@@ -57,7 +57,10 @@ async function notifyWebhook(report: StoredReport): Promise<void> {
   const url = process.env.REPORT_WEBHOOK_URL;
   if (!url) return;
 
-  const text = `Resource issue reported: "${report.name}" (${report.website}) in ${report.county} County, ${report.state}. Reason: ${report.reason}.${report.details ? ` Details: ${report.details}` : ""}`;
+  // Report fields are typed by the public, so escape Slack's control
+  // characters: otherwise someone could post @channel pings or disguised links.
+  const esc = (v: string) => v.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  const text = `Resource issue reported: "${esc(report.name)}" (${esc(report.website)}) in ${esc(report.county)} County, ${esc(report.state)}. Reason: ${esc(report.reason)}.${report.details ? ` Details: ${esc(report.details)}` : ""}`;
 
   try {
     await fetch(url, {

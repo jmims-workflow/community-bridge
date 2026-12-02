@@ -294,6 +294,44 @@ This would allow adoption and usefulness to be evaluated separately from simple 
 
 ---
 
+## Security Review
+
+A security review was completed in December 2026.
+
+### What was checked
+
+- **Secrets in Git history:** every commit on every branch was searched for API keys, tokens, passwords, and private keys. None were found; only placeholder values in `.env.example`.
+- **Key exposure:** `.env` is ignored by Git and Docker and was never committed. The production browser bundle was built and searched; it contains no keys. The Gemini key is read only on the server.
+- **Rate limiting, debug mode, and error messages:** checked on a local production build. The live deployment could not be reached from the review environment.
+- **Dependencies:** `npm audit` was run against the full dependency tree.
+- **Form inputs:** reviewed for cross-site scripting (XSS) and prompt injection. County names are limited to letters and basic punctuation, the state must match the official list, and categories come from a fixed list, so user text cannot add instructions to the AI prompt.
+
+### What was fixed
+
+- Links from AI results and search sources are only shown if they are ordinary `http` or `https` links, so a poisoned web page cannot plant a `javascript:` link.
+- Repeated categories in one request are merged, so a single request cannot trigger hundreds of AI calls.
+- A daily cap on live Gemini calls (`DAILY_GEMINI_CALL_LIMIT`, default 500) limits cost. Cached results do not count against it.
+- On Cloud Run, the rate limiter now identifies each visitor by their real address instead of grouping everyone behind Google's front end. Addresses that visitors add themselves are ignored.
+- Stored search results now expire after 24 hours instead of 3 days.
+- The report form has its own rate limit (5 per minute), and a failed report save no longer crashes the server.
+- All unexpected errors return a short generic message; details stay in server logs.
+- The server no longer announces it runs Express, and it sends `X-Content-Type-Options` and `Referrer-Policy` headers.
+- The admin token is compared in constant time.
+- Report text sent to Slack is escaped, so the public cannot trigger `@channel` pings or disguised links.
+- Request bodies are capped at 16 KB.
+- Nine known dependency vulnerabilities were reduced to one moderate issue in `qs`, which this app cannot reach because it uses Express's simple query parser.
+
+### Known limitations
+
+- **No Content Security Policy.** A strict CSP would add another layer against injected scripts, but it needs testing first so it does not break the app inside AI Studio's frame or its fonts.
+- **Counters are in memory and per instance.** The rate limits and daily Gemini cap reset when the server restarts, and each Cloud Run instance counts separately. With several instances running, the real daily ceiling is the cap times the number of instances. Keeping Cloud Run's maximum instances low, or moving the counters to Redis or Firestore, closes this gap.
+- **AI results can still be wrong or misleading.** Results grounded in web search could be influenced by a misleading web page. Listings are filtered and labeled as unverified, and reports clear the stored results, but human verification is still required.
+- **Anyone can clear stored results.** Submitting a report clears stored results for that county, which forces fresh AI calls on the next search. The report rate limit and daily cap bound the cost.
+- **Not applicable:** there is no database (so no SQL injection), no login or cookies (so no session theft or cross-site request forgery), and no file uploads.
+- **Recommended outside the code:** set a Google Cloud budget alert and restrict the Gemini API key to the Generative Language API in the Google Cloud console.
+
+---
+
 ## Current Limitations
 
 Community Bridge is a working prototype, not a finished public-service infrastructure platform.

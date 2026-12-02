@@ -86,7 +86,7 @@ Return a JSON array of real organizations, programs, or platforms with valid con
     parsed = [];
   }
 
-  const filtered = parsed
+  const filtered = (Array.isArray(parsed) ? parsed : [])
     .filter((item) => needs.includes(item.category))
     .filter(isSaneResourceItem)
     .map(sanitizeResourceItem);
@@ -103,6 +103,10 @@ Return a JSON array of real organizations, programs, or platforms with valid con
 // this rejects anything that looks like that before it ever reaches a user.
 function isSaneResourceItem(item: ResourceItem): boolean {
   if (!item.name || !item.description) return false;
+
+  // The website becomes a clickable link. Only allow real web links, never
+  // javascript:, data:, or other schemes a poisoned search result could plant.
+  if (!isSafeWebUrl(item.website)) return false;
 
   // Real org names and descriptions don't run this long.
   if (item.name.length > 120) return false;
@@ -152,7 +156,7 @@ function extractGroundingSources(response: unknown): GroundingSource[] {
     for (const chunk of chunks) {
       const uri = chunk?.web?.uri;
       const title = chunk?.web?.title ?? uri;
-      if (uri && !seen.has(uri)) {
+      if (uri && isSafeWebUrl(uri) && !seen.has(uri)) {
         seen.add(uri);
         sources.push({ title, url: uri });
       }
@@ -160,5 +164,15 @@ function extractGroundingSources(response: unknown): GroundingSource[] {
     return sources;
   } catch {
     return [];
+  }
+}
+
+export function isSafeWebUrl(value: unknown): boolean {
+  if (typeof value !== "string") return false;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:";
+  } catch {
+    return false;
   }
 }
