@@ -1,8 +1,9 @@
 import "dotenv/config";
 import express from "express";
 import path from "path";
+import { timingSafeEqual } from "crypto";
 import { fileURLToPath } from "url";
-import { rateLimit } from "./rateLimit.ts";
+import { rateLimit, reportRateLimit } from "./rateLimit.ts";
 import { cacheGet, cacheSet, cacheInvalidate, cacheKeyFor } from "./cache.ts";
 import { fetchResourcesFromModel } from "./resourceFinder.ts";
 import { addReport, getAllReports } from "./reports.ts";
@@ -26,7 +27,17 @@ if (!process.env.GEMINI_API_KEY) {
 }
 
 const app = express();
-app.use(express.json());
+// Don't advertise the server framework in every response.
+app.disable("x-powered-by");
+// This app never reads query strings; the simple parser avoids the extended
+// (qs) parser and its history of denial-of-service bugs.
+app.set("query parser", "simple");
+app.use((_req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+  next();
+});
+app.use(express.json({ limit: "16kb" }));
 
 app.post("/api/resources", rateLimit, async (req, res) => {
   const body = req.body as Partial<FindResourcesRequest>;
@@ -42,7 +53,11 @@ app.post("/api/resources", rateLimit, async (req, res) => {
     res.status(400).json({ error: "Please choose a valid U.S. state." });
     return;
   }
-  const validNeeds = needs.filter((n): n is ResourceCategory => VALID_CATEGORIES.includes(n as ResourceCategory));
+  // De-duplicated so one request can't list the same category hundreds of
+  // times and trigger that many parallel AI calls.
+  const validNeeds = [...new Set(needs)].filter((n): n is ResourceCategory =>
+    VALID_CATEGORIES.includes(n as ResourceCategory)
+  );
   if (validNeeds.length === 0) {
     res.status(400).json({ error: "Please select at least one category." });
     return;
@@ -79,7 +94,7 @@ app.post("/api/resources", rateLimit, async (req, res) => {
   }
 });
 
-app.post("/api/report", async (req, res) => {
+app.post("/api/report", reportRateLimit, async (req, res) => {
   const body = req.body as Partial<ReportIssueRequest>;
   const { name, website, county, state, reason } = body;
 
@@ -88,21 +103,29 @@ app.post("/api/report", async (req, res) => {
     return;
   }
 
-  await addReport({
-    name: String(name).slice(0, 200),
-    website: String(website).slice(0, 500),
-    county: String(county).slice(0, 60),
-    state: String(state).slice(0, 60),
-    reason: String(reason).slice(0, 100),
-    details: body.details ? String(body.details).slice(0, 1000) : undefined,
-  });
+  try {
+    await addReport({
+      name: String(name).slice(0, 200),
+      website: String(website).slice(0, 500),
+      county: String(county).slice(0, 60),
+      state: String(state).slice(0, 60),
+      reason: String(reason).slice(0, 100),
+      details: body.details ? String(body.details).slice(0, 1000) : undefined,
+    });
+  } catch (error) {
+    // Without this, a failed disk write is an unhandled rejection, which
+    // crashes the whole Node process.
+    console.error("Error saving report:", error);
+    res.status(500).json({ error: "Couldn't save that report. Please try again." });
+    return;
+  }
 
   // Force the next search for this county/state/category combo to skip the
   // cache, since we now know at least one entry there may be stale or bad.
   // We don't know the exact category here, so bust all of this county+state's
   // category caches to be safe.
   for (const category of VALID_CATEGORIES) {
-    cacheInvalidate(cacheKeyFor(county, state, category));
+    cacheInvalidate(cacheKeyFor(String(county), String(state), category));
   }
 
   res.json({ ok: true });
@@ -112,12 +135,25 @@ app.post("/api/report", async (req, res) => {
 // enough to keep this off by default until an ADMIN_TOKEN is configured.
 app.get("/api/reports", async (req, res) => {
   const token = req.header("x-admin-token");
-  if (!process.env.ADMIN_TOKEN || token !== process.env.ADMIN_TOKEN) {
+  if (!process.env.ADMIN_TOKEN || !tokensMatch(token, process.env.ADMIN_TOKEN)) {
     res.status(404).end();
     return;
   }
-  res.json(await getAllReports());
+  try {
+    res.json(await getAllReports());
+  } catch (error) {
+    console.error("Error reading reports:", error);
+    res.status(500).json({ error: "Couldn't load reports." });
+  }
 });
+
+// Constant-time comparison so response timing doesn't hint at the token.
+function tokensMatch(given: string | undefined, expected: string): boolean {
+  if (!given) return false;
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 if (process.env.NODE_ENV === "production") {
   const distPath = path.join(__dirname, "..", "dist");
@@ -126,6 +162,15 @@ if (process.env.NODE_ENV === "production") {
     res.sendFile(path.join(distPath, "index.html"));
   });
 }
+
+// Catch-all error handler (malformed JSON, oversized bodies, anything thrown
+// synchronously). Logs details server-side and returns a generic JSON message,
+// so no stack traces or internals reach the browser even outside production.
+app.use((err: any, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
+  console.error("Unhandled request error:", err);
+  const status = typeof err?.status === "number" && err.status >= 400 && err.status < 500 ? err.status : 500;
+  res.status(status).json({ error: status === 500 ? "Something went wrong. Please try again." : "Invalid request." });
+});
 
 function dedupeSources<T extends { url: string }>(sources: T[]): T[] {
   const seen = new Set<string>();
