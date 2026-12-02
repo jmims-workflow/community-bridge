@@ -9,7 +9,9 @@ interface CacheEntry<T> {
 
 const store = new Map<string, CacheEntry<unknown>>();
 
-const DEFAULT_TTL_MS = 1000 * 60 * 60 * 24 * 3; // 3 days: fresh enough, but avoids re-querying on every click
+// 24 hours: avoids re-querying on every click, while limiting how long a bad
+// or outdated listing can keep being shown to other people.
+const DEFAULT_TTL_MS = 1000 * 60 * 60 * 24;
 
 export function cacheGet<T>(key: string): T | null {
   const entry = store.get(key);

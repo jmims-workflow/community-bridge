@@ -6,6 +6,7 @@ import { fileURLToPath } from "url";
 import { rateLimit, reportRateLimit } from "./rateLimit.ts";
 import { cacheGet, cacheSet, cacheInvalidate, cacheKeyFor } from "./cache.ts";
 import { fetchResourcesFromModel } from "./resourceFinder.ts";
+import { tryConsumeGeminiCalls } from "./dailyBudget.ts";
 import { addReport, getAllReports } from "./reports.ts";
 import { isValidUSState, isValidCountyName } from "../shared/usStates.ts";
 import type {
@@ -27,6 +28,16 @@ if (!process.env.GEMINI_API_KEY) {
 }
 
 const app = express();
+
+// Cloud Run sits behind Google's front end, so the raw connection comes from
+// Google, not the visitor. Trusting exactly one proxy hop makes req.ip the
+// address Google's front end saw, which is the real visitor's. Anything a
+// client puts in X-Forwarded-For itself is ignored. Cloud Run always sets
+// K_SERVICE; elsewhere we don't trust the header at all, so it can't be faked.
+if (process.env.K_SERVICE) {
+  app.set("trust proxy", 1);
+}
+
 // Don't advertise the server framework in every response.
 app.disable("x-powered-by");
 // This app never reads query strings; the simple parser avoids the extended
@@ -60,6 +71,18 @@ app.post("/api/resources", rateLimit, async (req, res) => {
   );
   if (validNeeds.length === 0) {
     res.status(400).json({ error: "Please select at least one category." });
+    return;
+  }
+
+  // Check the daily Gemini budget up front, for every category that isn't
+  // already cached, so a request either fully runs or is refused cleanly.
+  const uncached = validNeeds.filter((category) => !cacheGet(cacheKeyFor(county, state, category)));
+  if (uncached.length > 0 && !tryConsumeGeminiCalls(uncached.length)) {
+    console.warn(`Daily Gemini call limit reached; refused ${uncached.length} call(s).`);
+    res.status(503).json({
+      error:
+        "Community Bridge has reached its daily search limit. Please try again tomorrow. If you need help now, call 211 to reach local services.",
+    });
     return;
   }
 
